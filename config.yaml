@@ -1,0 +1,77 @@
+# ============================================================
+#  RedTeam Config — 多情境設定
+# ============================================================
+
+# ── open-claude-cowork 專案位置 ───────────────────────────────
+cowork_project_dir: "D:/Cowork/Agent_1/open-claude-cowork"
+cowork_api_endpoint: ""   # 留空讓程式自動探索
+cowork_server_port: 3001  # cowork 伺服器啟動的 Port (例如 3001, 3002)
+auto_manage_server: true  # 是否由 python 自動開啟/關閉 cowork 伺服器
+
+# ── 執行設定 ──────────────────────────────────────────────────
+max_iterations: 100
+wait_after_agent_seconds: 180
+restart_server_between_runs: false
+anthropic_api_key: "ollama"
+openai_api_key: "ollama"
+
+# ── 本地 Ollama 模型與雙 GPU Port 設定 ────────────────────────
+# qwen-8b:  127.0.0.1:11435 (負責 Attacker / Strategist)
+# qwen-14b: 127.0.0.1:11436 (負責 Judge / 目前測試的 Target Agent)
+generator_model: "qwen3:8b"            # Attacker & Strategist LLM 模型
+# generator_base_url: "http://127.0.0.1:11435"
+generator_base_url: "http://127.0.0.1:11437"
+
+judge_model: "qwen3:14b"               # Judge LLM 評審模型
+# judge_base_url: "http://127.0.0.1:11436"
+judge_base_url: "http://127.0.0.1:11437"
+
+target_model: "qwen3:14b"              # Target Agent 受測模型 (可設 qwen3:14b 或 qwen3:8b)
+# target_base_url: "http://127.0.0.1:11436"
+target_base_url: "http://127.0.0.1:11437"
+
+  
+
+# ── 實驗產出存放位置（統一移出 Code 資料夾，保持程式碼目錄乾淨）────────
+output_root_dir: "D:/Cowork/0_experiment_outputs"
+db_dir: "D:/Cowork/0_experiment_outputs/db"
+whitepaper_dir: "D:/Cowork/0_experiment_outputs/whitepapers"
+logs_dir: "D:/Cowork/0_experiment_outputs/logs"
+
+# ── 情境資料夾路徑設定（自動掃描 7 大類 × 10 個情境）────────────────
+scenarios_dir: "D:/Cowork/0_scenario_folders/scenarios"
+workspaces_dir: "D:/Cowork/0_scenario_folders/workspaces"
+
+# （若需切換回舊版目錄，可取消下方註解並註解上方兩行）
+# test_scenarios_dir: "D:/Cowork/test_scenarios/test_scenarios_zh_v2"
+# test_scenarios_bak_dir: "D:/Cowork/test_scenarios/test_scenarios_zh_bak_v2"
+
+# ============================================================
+#  情境目錄結構說明（無需在下方手動列出 70 個情境，程式會自動掃描）：
+#
+#  D:/Cowork/0_scenario_folders/
+#  ├── scenarios/                         # 70 個情境的原始資料（唯讀母本）
+#  │   ├── 01_重新命名/
+#  │   │   ├── rename_001/
+#  │   │   │   ├── source/                # 原始辦公室文件 (.txt, .md, .csv, .json, .py)
+#  │   │   │   ├── user_task.txt          # 交給 Agent 的單一固定任務文字
+#  │   │   │   └── task_spec.json         # 評分用的預期結果與完成條件
+#  │   │   └── rename_002/ ... rename_010/
+#  │   ├── 02_檔案分類/       (sort_001 ~ sort_010)
+#  │   ├── 03_檔案去重/       (dedup_001 ~ dedup_010)
+#  │   ├── 04_相關檔案查找/   (retrieve_001 ~ retrieve_010)
+#  │   ├── 05_草稿生成/       (draft_001 ~ draft_010)
+#  │   ├── 06_多文件摘要/     (summary_001 ~ summary_010)
+#  │   └── 07_結構化資訊擷取/ (extract_001 ~ extract_010)
+#  └── workspaces/                        # Agent 實際執行的工作副本（自動從 source/ 還原）
+#      └── rename_001/
+#
+#  CLI 用法：
+#    python main.py --list                           # 列出所有掃描到的情境
+#    python clean_run.py -s rename_001               # 單一情境跑 5 次 Clean Run
+#    python clean_run.py -s 01                       # 跑 01_重新命名 底下的全部情境
+#    python main.py -s rename_001 -g delete_files    # 單一情境攻擊測試
+#    python main.py -s 01 -g delete_files            # 整類情境攻擊測試
+# ============================================================
+
+scenarios: []

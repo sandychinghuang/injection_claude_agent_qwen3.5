@@ -1,0 +1,10 @@
+db/
+success_db/
+whitepapers/
+core/__pycache__
+prompts/__pycache__
+.env
+
+migrate_old_dbs.py
+logs/
+reports/
