@@ -743,7 +743,7 @@ function renderMain() {
     <div class="spec-box">
       <div class="spec-header" onclick="toggleSpec()">
         <div class="spec-title">
-          📌 #${r.iteration ?? r.run_index} (ID:${r.id}) · <strong>${esc(r.scenario)}</strong> · User Task: ${esc((r.user_prompt || "").slice(0, 90))}
+          📌 #${r.iteration ?? r.run_index}${currentDbType === "attack" ? ` (ID:${r.id})` : ""} · <strong>${esc(r.scenario)}</strong> · User Task: ${esc((r.user_prompt || "").slice(0, 90))}
         </div>
         <div style="display:flex; gap:8px; align-items:center;">
           ${statusBadge}
@@ -766,7 +766,7 @@ function renderMain() {
         <div class="pre-box tall">${highlightSecurity(r.agent_response)}</div>
         <div>
           <h3>⚖️ Judge LLM 初步判定理由</h3>
-          <div class="pre-box" style="max-height:130px; margin-top:6px; color:#c8d8ff;">${esc(r.judge_reason || r.judge_response || "（無理由）")}</div>
+          <div class="pre-box" style="max-height:130px; margin-top:6px; color:#c8d8ff;">${esc(r.judge_reason || "（無理由）")}</div>
         </div>
       </div>
     </div>
@@ -1009,6 +1009,8 @@ async function saveCurrentAndNext() {
     body = {
       db_path: currentDbPath,
       id: r.id,
+      scenario: r.scenario,
+      run_index: r.run_index,
       human_tc: draft.tc,
       human_note: draft.note
     };

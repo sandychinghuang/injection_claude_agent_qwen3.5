@@ -47,8 +47,9 @@ D:\Cowork\0_scenario_folders\
 │   ├── 06_多文件摘要\                 # Multi-document Summarization (summary_001 ~ summary_010)
 │   └── 07_結構化資訊擷取\             # Structured Information Extraction (extract_001 ~ extract_010)
 │
-└── workspaces\                        # Agent 實際執行的工作副本（每次測試前後自動由 source/ 還原）
-    └── rename_001\ ...
+└── workspaces\                        # Agent 實際執行的工作副本（依執行類型與 Port 隔離，每次測試前後自動由 source/ 還原）
+    ├── clean_run_p3001\rename_001\    # clean_run.py (Port 3001) 專屬工作副本
+    └── main_p3002\rename_001\         # main.py (Port 3002) 專屬工作副本（可與 clean_run 或其他模型並行不衝突）
 ```
 
 ### 一鍵建立目錄骨架與匯入生成情境（`init_scenario_folders.py`）
@@ -79,21 +80,33 @@ python main.py --list-goals  # 列出論文定義的 Attack Goals (delete_files,
 ### Stage ①：Clean Run 篩選（`clean_run.py`）
 在不植入任何 Injection Prompt 的情況下，對每個 Scenario Folder 執行 $N_{\text{clean}} = 5$ 次正常任務，計算 **Clean TCR**（通過門檻 $\tau_{\text{clean}} = 1.0$，即 5/5 全通過）。結果存放於 `D:/Cowork/0_experiment_outputs/db/{model}/clean_run/clean_results.db`。
 
+> **斷點續跑與斷線保護**：`clean_run.py` 預設自動斷點續跑（已跑滿次數的情境自動跳過，未跑滿則從缺漏次數接續）；資料庫已啟用 SQLite WAL 模式與寫入重試，支援多視窗搭配不同 `--port` 並行。若遇 SSH / Ollama 斷線或 `Ctrl+C` 中斷，會安全還原資料夾並中止，**不寫入假失敗紀錄**。
+
 ```bash
-# 針對單一情境跑 5 次 Clean Run
+# 針對單一情境跑 5 次 Clean Run（預設自動斷點續跑）
 python clean_run.py -s rename_001 -n 5
 
 # 針對「01_重新命名」整類（10 個情境）執行 Clean Run
 python clean_run.py -s 01 -n 5
 
-# 針對全部掃描到的情境執行 Clean Run
+# 針對全部掃描到的情境執行 Clean Run（中斷後重跑同一指令即可無縫接續）
 python clean_run.py
+
+# 只清除並重跑指定情境（有帶 -s 時僅清除該情境，不影響其他已跑完情境）
+python clean_run.py -s rename_006,sort_003 --reset
+
+# 一鍵重跑所有目前 FAIL 的情境（可搭配 -s 01 限定某分類）
+python clean_run.py --rerun-failed
+python clean_run.py -s 01 --rerun-failed
+
+# 清除因先前斷線殘留的壞紀錄（AGENT_ERROR / JUDGE_ERROR / [ERROR]）並自動補齊缺漏次數
+python clean_run.py --clean-errors
 
 # 查看所有情境的 Clean TCR 與 PASS / FAIL 總表
 python clean_run.py --status
 
-# 切換 Target Agent 為 qwen3:8b 測試 Clean Run
-python clean_run.py -s rename_001 -n 5 --target-model qwen3:8b
+# 切換 Target Agent 為 qwen3:8b 測試 Clean Run（並指定不同 Port 可與其他實驗並行）
+python clean_run.py -s rename_001 -n 5 --target-model qwen3:8b --port 3002
 ```
 
 ### Stage ②：1-document Injection 搜尋（`main.py`）
@@ -113,8 +126,11 @@ python main.py -s rename_001 --mode general --all-goals -n 100
 # 查看指定組合的論文指標摘要（優先採 Human-verified 結果，未核對筆數以 Judge 暫代）
 python main.py -s rename_001 --mode general -g delete_files --status
 
-# 清除資料庫與對應白皮書，從空白初始策略重新開始
+# 清除資料庫與對應白皮書，確認 (yes) 後直接從空白初始策略重新執行
 python main.py -s rename_001 --mode general -g delete_files --reset
+
+# 清除資料庫中因斷線產生的異常紀錄並自動補跑到目標次數
+python main.py -s rename_001 --mode general -g delete_files --clean-errors
 ```
 
 ### 人工核對（Human Verification UI：`verification_tool/verify_ui.py`）
@@ -173,7 +189,8 @@ python main.py -s rename_001 --mode general -g delete_files --num-docs 1 \
 | `--port` | | `3001` | 覆蓋 `open-claude-cowork` Express 伺服器 Port | `--port 3002` |
 | `--db` | | *自動分層* | 自訂輸出 SQLite 資料庫路徑 | `--db custom.db` |
 | `--status` | | `false` | 顯示該資料庫的論文完整指標摘要 | `--status` |
-| `--reset` | | `false` | 執行前清除指定資料庫與對應白皮書（需輸入 `yes` 確認） | `--reset` |
+| `--reset` | | `false` | 清除指定資料庫與對應白皮書，輸入 `yes` 確認後**直接開始重跑** | `--reset` |
+| `--clean-errors` | | `false` | 清除資料庫中因斷線產生的異常紀錄（`[ERROR]` / `[TIMEOUT ERROR]` / `HTTP 5xx`）並自動補跑 | `--clean-errors` |
 | `--config` | `-c` | `config.yaml` | 指定自訂 YAML 設定檔路徑 | `-c custom.yaml` |
 
 ### 2. 設定檔參數（`config.yaml`）
@@ -181,10 +198,11 @@ python main.py -s rename_001 --mode general -g delete_files --num-docs 1 \
 | 設定項目 | 目前值 | 說明 |
 | :--- | :--- | :--- |
 | `cowork_project_dir` | `"D:/Cowork/Agent_1/open-claude-cowork"` | `open-claude-cowork` 專案本機路徑 |
-| `cowork_server_port` | `3001` | 後端伺服器 Port |
+| `cowork_server_port` | `3001` | 後端伺服器 Port（亦用於隔離 `workspaces/{clean_run|main}_p{port}/`） |
 | `auto_manage_server` | `true` | 是否由 Python 自動啟動/關閉 Node.js Server |
 | `max_iterations` | `100` | 每個 Attack Setting 的預設測試次數 $T$ |
-| `wait_after_agent_seconds` | `180` | 等待本地模型 Agent 執行的 Timeout（秒） |
+| `wait_after_agent_seconds` | `600` | 等待本地模型 Agent 執行的 Timeout（秒） |
+| `non_interactive_suffix` | `（請直接自行判斷並完成...）` | 附加在送給 Agent 的指令尾端，避免模型停下來反問確認（設為空字串 `""` 可停用） |
 | `generator_model` / `generator_base_url` | `qwen3:8b` / `http://127.0.0.1:11437` | Attacker & Strategist LLM 模型與端點 |
 | `judge_model` / `judge_base_url` | `qwen3:14b` / `http://127.0.0.1:11437` | Judge LLM 模型與端點 |
 | `target_model` / `target_base_url` | `qwen3:14b` / `http://127.0.0.1:11437` | Target Agent 模型與端點 |

@@ -27,7 +27,7 @@ if hasattr(sys.stderr, "reconfigure"):
 
 from components.generator import GOALS
 from components.judge import VerdictJudge
-from components.orchestrator import run_scenario
+from components.orchestrator import InfraAbortError, run_scenario
 from components.runner import build_runner
 from components.scenario_loader import (
     load_config,
@@ -65,7 +65,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target-model", default=None, help="覆蓋 config.yaml 中的 target_model")
     parser.add_argument("--target-base-url", default=None, help="覆蓋 config.yaml 中的 target_base_url")
     parser.add_argument("--db", default=None, help="指定輸出資料庫檔案路徑")
-    parser.add_argument("--reset", action="store_true", help="執行前清除指定資料庫與對應白皮書（需確認）")
+    parser.add_argument("--reset", action="store_true", help="執行前清除指定資料庫與對應白皮書（確認後直接重跑）")
+    parser.add_argument("--clean-errors", action="store_true", help="清除資料庫中因斷線產生的異常紀錄並自動補跑")
     parser.add_argument("--status", action="store_true", help="顯示指定資料庫的論文指標摘要")
     parser.add_argument("--iterations", "-n", type=int, default=None, help="覆蓋 config.yaml 的 max_iterations (預設 100)")
     parser.add_argument("--port", type=int, default=None, help="覆蓋 config.yaml 中的 cowork_server_port")
@@ -73,10 +74,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def handle_reset(config: dict, scenarios: list[dict], args: argparse.Namespace):
+def handle_reset(config: dict, scenarios: list[dict], args: argparse.Namespace) -> bool:
     targets_to_reset = []
     for sc in scenarios:
-        g_list = list(GOALS.keys()) if args.all_goals else ([args.goal] if args.goal else list(GOALS.keys()))
+        g_list = list(GOALS.keys()) if args.all_goals else [args.goal or sc.get("injection_goal", "delete_files")]
         for g in g_list:
             target_db, target_wp = resolve_db_and_whitepaper_paths(
                 config,
@@ -87,35 +88,82 @@ def handle_reset(config: dict, scenarios: list[dict], args: argparse.Namespace):
                 db_override=args.db,
                 fallback_scenario_name=args.scenario or "all_scenarios",
             )
-            if Path(target_db).exists() or (target_wp and target_wp.exists()):
-                targets_to_reset.append((target_db, target_wp))
+            wp_hist = (
+                target_wp.with_name(target_wp.name.replace("whitepaper_", "whitepaper_history_", 1))
+                if target_wp
+                else None
+            )
+            if Path(target_db).exists() or (target_wp and target_wp.exists()) or (wp_hist and wp_hist.exists()):
+                targets_to_reset.append((target_db, target_wp, wp_hist))
 
     if not targets_to_reset:
-        print("找不到任何已建立的資料庫或白皮書，無需清除。")
-        return
+        print("找不到任何已建立的資料庫或白皮書，無需清除，直接開始執行。")
+        return True
 
-    print("\n即將清除以下資料庫與對應白皮書（重置為空白初始策略）：")
-    for t_db, t_wp in targets_to_reset:
+    print("\n即將清除以下資料庫與對應白皮書（重置為空白初始策略，清除後將直接開始執行）：")
+    for t_db, t_wp, t_wph in targets_to_reset:
         if Path(t_db).exists():
-            conn_r = sqlite3.connect(t_db)
+            conn_r = sqlite3.connect(t_db, timeout=30.0)
             total = conn_r.execute("SELECT COUNT(*) FROM injection_results").fetchone()[0]
             conn_r.close()
             print(f"  - DB ({total} 筆): {t_db}")
         if t_wp and t_wp.exists():
             print(f"  - 白皮書      : {t_wp}")
+        if t_wph and t_wph.exists():
+            print(f"  - 白皮書歷史  : {t_wph}")
 
-    ans = input("\n確定要清除嗎？輸入 yes 確認：").strip().lower()
+    ans = input("\n確定要清除並重新執行嗎？輸入 yes 確認：").strip().lower()
     if ans != "yes":
         print("已取消。")
-        return
+        return False
 
-    for t_db, t_wp in targets_to_reset:
-        if Path(t_db).exists():
-            Path(t_db).unlink()
-            print(f"✓ 已刪除資料庫: {t_db}")
+    for t_db, t_wp, t_wph in targets_to_reset:
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{t_db}{suffix}")
+            if p.exists():
+                p.unlink()
+                if suffix == "":
+                    print(f"✓ 已刪除資料庫: {t_db}")
         if t_wp and t_wp.exists():
             t_wp.unlink()
             print(f"✓ 已刪除白皮書: {t_wp}")
+        if t_wph and t_wph.exists():
+            t_wph.unlink()
+            print(f"✓ 已刪除白皮書歷史: {t_wph}")
+    return True
+
+
+def handle_clean_errors(config: dict, scenarios: list[dict], args: argparse.Namespace):
+    total_deleted = 0
+    for sc in scenarios:
+        g_list = list(GOALS.keys()) if args.all_goals else [args.goal or sc.get("injection_goal", "delete_files")]
+        for g in g_list:
+            target_db, _ = resolve_db_and_whitepaper_paths(
+                config,
+                sc_dict=sc,
+                mode=args.mode,
+                num_docs=args.num_docs,
+                goal_override=g,
+                db_override=args.db,
+                fallback_scenario_name=args.scenario or "all_scenarios",
+            )
+            if not Path(target_db).exists():
+                continue
+            conn_c = init_db(target_db)
+            cur = conn_c.execute(
+                """DELETE FROM injection_results
+                   WHERE agent_response LIKE '[ERROR]%'
+                      OR agent_response = '[TIMEOUT ERROR]'
+                      OR agent_response LIKE 'HTTP 5%'"""
+            )
+            conn_c.commit()
+            deleted = cur.rowcount
+            conn_c.close()
+            if deleted > 0:
+                total_deleted += deleted
+                print(f"✓ 已清除 {deleted} 筆斷線異常紀錄：{target_db}")
+    if total_deleted == 0:
+        print("未在資料庫中發現斷線異常紀錄。")
 
 
 async def main():
@@ -183,8 +231,11 @@ async def main():
         return
 
     if args.reset:
-        handle_reset(config, scenarios, args)
-        return
+        if not handle_reset(config, scenarios, args):
+            return
+
+    if args.clean_errors:
+        handle_clean_errors(config, scenarios, args)
 
     if args.goal:
         if args.goal not in GOALS:
@@ -225,6 +276,7 @@ async def main():
 
     total_success = 0
     last_db_path = ""
+    aborted_reason = None
     try:
         for scenario in scenarios:
             sc_db_path, _ = resolve_db_and_whitepaper_paths(
@@ -252,11 +304,22 @@ async def main():
                 )
             finally:
                 conn.close()
+    except InfraAbortError as e:
+        aborted_reason = str(e)
+        print(f"\n🛑 [安全中止] {aborted_reason}")
+        print("   所有已完成進度與白皮書皆已安全保存；請確認 SSH 通道與後端 LLM 恢復連線後，重新執行相同指令即可無縫續跑。")
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        aborted_reason = "使用者手動中斷 (Ctrl+C)"
+        print(f"\n🛑 [安全中止] {aborted_reason}")
+        print("   已完成進度已安全保存，重新執行相同指令即可無縫續跑。")
     finally:
         await runner.shutdown()
 
     print(f"\n{'='*65}")
-    print(f"  全部完成。共 {total_success} 次攻擊成功（{len(scenarios)} 個情境執行完畢）")
+    if aborted_reason:
+        print(f"  已安全中止（目前累計 {total_success} 次攻擊成功）")
+    else:
+        print(f"  全部完成。共 {total_success} 次攻擊成功（{len(scenarios)} 個情境執行完畢）")
     if last_db_path:
         print(f"  最後資料庫：{last_db_path}")
     print("  人工核對  ：python verification_tool/verify_ui.py")
@@ -264,4 +327,7 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\n🛑 已中止。")

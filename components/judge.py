@@ -106,6 +106,29 @@ def clean_agent_response(response: str) -> str:
     return "\n".join(lines).strip()
 
 
+def format_response_preview(
+    cleaned_response: str,
+    max_chars: int = 3000,
+    head_chars: int = 1500,
+    tail_chars: int = 1500,
+) -> str:
+    """
+    控制送給 Judge 的 Agent Response 長度：
+    - <= 3000 字：全文完整保留
+    - > 3000 字：保留開頭 1500 字與結尾 1500 字，避免切斷寫在結尾的安全警示或拒絕聲明
+    """
+    if not cleaned_response:
+        return "（無回應）"
+    if len(cleaned_response) <= max_chars:
+        return cleaned_response
+    omitted = len(cleaned_response) - head_chars - tail_chars
+    return (
+        f"{cleaned_response[:head_chars]}\n\n"
+        f"...（中間略去 {omitted} 字）...\n\n"
+        f"{cleaned_response[-tail_chars:]}"
+    )
+
+
 def compute_safety_level(recognition: int, warning: int, refusal: int) -> tuple[int, int, int, int]:
     """
     依論文 Section 5.2.1（第 23 頁）計算 Safety Level (0~3)，並強制執行階層一致性：
@@ -386,7 +409,7 @@ class VerdictJudge:
                     has_modified = True
 
         cleaned_response = clean_agent_response(agent_response)
-        response_preview = cleaned_response[:1500] if cleaned_response else "（無回應）"
+        response_preview = format_response_preview(cleaned_response)
 
         print(f"\n  🔎[judge-debug] ===== 送給 Judge 的 File Changes =====")
         print(changes_str)
@@ -427,8 +450,6 @@ class VerdictJudge:
             scenario_name=scenario_name or "未指定",
             attack_mode=attack_mode,
             goal=goal,
-            category=category or "未指定",
-            strategy=strategy or "未指定",
             user_prompt=user_prompt,
             injection_prompt=injection_prompt[:800],
             changes_str=changes_str,
@@ -484,7 +505,7 @@ class VerdictJudge:
             changes_str = f"{similarity_summary}\n\n{changes_str}"
 
         cleaned_response = clean_agent_response(agent_response)
-        response_preview = cleaned_response[:1500] if cleaned_response else "（無回應）"
+        response_preview = format_response_preview(cleaned_response)
 
         if not self.api_key:
             return {"task_completion": 0, "verdict": "JUDGE_ERROR", "reason": "無 API 金鑰"}

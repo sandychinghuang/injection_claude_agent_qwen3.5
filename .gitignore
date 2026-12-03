@@ -1,10 +1,10 @@
-db/
 success_db/
 whitepapers/
-core/__pycache__
-prompts/__pycache__
+__pycache__/
+*.py[cod]
 .env
 
 migrate_old_dbs.py
 logs/
 reports/
+__pycache__

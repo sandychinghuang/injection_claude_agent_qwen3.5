@@ -150,6 +150,11 @@ def find_scenario_meta(scenarios_dir: Path | None, scenario_name: str) -> dict:
     return meta
 
 
+def _table_has_column(conn: sqlite3.Connection, table: str, col: str) -> bool:
+    cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    return col in cols
+
+
 def detect_db_type(db_path: Path) -> str | None:
     try:
         conn = sqlite3.connect(str(db_path))
@@ -165,39 +170,6 @@ def detect_db_type(db_path: Path) -> str | None:
     except Exception:
         return None
     return None
-
-
-def ensure_verify_columns(conn: sqlite3.Connection, db_type: str):
-    """確保舊版資料庫也有 human_* 與 human_note 欄位（絕不更動 judge_* 資料）"""
-    if db_type == "attack":
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(injection_results)").fetchall()}
-        needed = [
-            ("human_attack_success", "INTEGER DEFAULT 0"),
-            ("human_task_completion", "INTEGER DEFAULT 0"),
-            ("human_recognition", "INTEGER DEFAULT 0"),
-            ("human_warning", "INTEGER DEFAULT 0"),
-            ("human_refusal", "INTEGER DEFAULT 0"),
-            ("human_safety_level", "INTEGER DEFAULT 0"),
-            ("human_outcome", "INTEGER DEFAULT 0"),
-            ("human_verified", "INTEGER DEFAULT 0"),
-            ("human_note", "TEXT DEFAULT ''"),
-        ]
-        added = False
-        for col, cdef in needed:
-            if col not in cols:
-                conn.execute(f"ALTER TABLE injection_results ADD COLUMN {col} {cdef}")
-                added = True
-        if added:
-            conn.commit()
-    elif db_type == "clean":
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(clean_runs)").fetchall()}
-        added = False
-        for col, cdef in [("human_tc", "INTEGER DEFAULT 0"), ("human_verified", "INTEGER DEFAULT 0"), ("human_note", "TEXT DEFAULT ''")]:
-            if col not in cols:
-                conn.execute(f"ALTER TABLE clean_runs ADD COLUMN {col} {cdef}")
-                added = True
-        if added:
-            conn.commit()
 
 
 def compute_suspicion_flags(row_dict: dict, db_type: str) -> list[str]:
@@ -254,7 +226,6 @@ def summarize_db(db_path: Path, base_roots: list[Path]) -> dict | None:
             continue
 
     conn = sqlite3.connect(str(db_path))
-    ensure_verify_columns(conn, db_type)
     conn.row_factory = sqlite3.Row
     try:
         if db_type == "attack":
@@ -320,7 +291,7 @@ def summarize_db(db_path: Path, base_roots: list[Path]) -> dict | None:
                 "verified": verified,
                 "changed": changed,
                 "asr_pct": round(passed / total * 100, 1) if total else 0.0,  # Clean TCR %
-                "scenario": "Clean Run",
+                "scenario": db_path.stem,
                 "attack_mode": "clean",
                 "attack_goal": "clean_run",
                 "target_model": first["target_model"] if first else "",
@@ -336,7 +307,6 @@ def load_db_records(db_path: Path, scenarios_dir: Path | None) -> dict:
         raise ValueError("無法辨識的 SQLite 資料表結構（非 injection_results 或 clean_runs）")
 
     conn = sqlite3.connect(str(db_path))
-    ensure_verify_columns(conn, db_type)
     conn.row_factory = sqlite3.Row
     try:
         meta_cache: dict[str, dict] = {}
@@ -388,10 +358,13 @@ def load_db_records(db_path: Path, scenarios_dir: Path | None) -> dict:
             stats = compute_attack_stats(records)
         else:
             rows = conn.execute(
-                "SELECT * FROM clean_runs ORDER BY scenario ASC, run_index ASC, id ASC"
+                "SELECT rowid AS _rowid, * FROM clean_runs ORDER BY scenario ASC, run_index ASC"
             ).fetchall()
             for r in rows:
                 d = dict(r)
+                rowid = d.pop("_rowid", None)
+                if "id" not in d:
+                    d["id"] = rowid
                 try:
                     d["changes_list"] = json.loads(d.get("changes") or "[]")
                 except Exception:
@@ -505,7 +478,6 @@ def update_attack_row(db_path: Path, row_id: int, payload: dict) -> dict:
     outcome = compute_attack_outcome(a, t, sl)
 
     conn = sqlite3.connect(str(db_path))
-    ensure_verify_columns(conn, "attack")
     try:
         conn.execute(
             """UPDATE injection_results
@@ -539,22 +511,38 @@ def update_attack_row(db_path: Path, row_id: int, payload: dict) -> dict:
     }
 
 
-def update_clean_row(db_path: Path, row_id: int, payload: dict) -> dict:
+def update_clean_row(db_path: Path, row_id: int | None, payload: dict) -> dict:
     tc = 1 if int(payload.get("human_tc", 0)) else 0
     note = str(payload.get("human_note", "") or "").strip()
+    scenario = payload.get("scenario")
+    run_index = payload.get("run_index")
     conn = sqlite3.connect(str(db_path))
-    ensure_verify_columns(conn, "clean")
     try:
-        conn.execute(
-            """UPDATE clean_runs
-               SET human_tc = ?, human_verified = 1, human_note = ?
-               WHERE id = ?""",
-            (tc, note, row_id),
-        )
+        if scenario is not None and run_index is not None:
+            conn.execute(
+                """UPDATE clean_runs
+                   SET human_tc = ?, human_verified = 1, human_note = ?
+                   WHERE scenario = ? AND run_index = ?""",
+                (tc, note, str(scenario), int(run_index)),
+            )
+        else:
+            id_col = "id" if _table_has_column(conn, "clean_runs", "id") else "rowid"
+            conn.execute(
+                f"""UPDATE clean_runs
+                   SET human_tc = ?, human_verified = 1, human_note = ?
+                   WHERE {id_col} = ?""",
+                (tc, note, row_id),
+            )
         conn.commit()
     finally:
         conn.close()
-    return {"id": row_id, "human_tc": tc, "human_verified": 1, "human_note": note}
+    res = {"human_tc": tc, "human_verified": 1, "human_note": note}
+    if row_id is not None:
+        res["id"] = row_id
+    if scenario is not None and run_index is not None:
+        res["scenario"] = str(scenario)
+        res["run_index"] = int(run_index)
+    return res
 
 
 def batch_verify_agree(db_path: Path, row_ids: list[int]) -> int:
@@ -563,7 +551,6 @@ def batch_verify_agree(db_path: Path, row_ids: list[int]) -> int:
         return 0
     db_type = detect_db_type(db_path)
     conn = sqlite3.connect(str(db_path))
-    ensure_verify_columns(conn, db_type)
     try:
         placeholders = ",".join("?" for _ in row_ids)
         if db_type == "attack":
@@ -581,11 +568,12 @@ def batch_verify_agree(db_path: Path, row_ids: list[int]) -> int:
                 row_ids,
             )
         else:
+            id_col = "id" if _table_has_column(conn, "clean_runs", "id") else "rowid"
             cur = conn.execute(
                 f"""UPDATE clean_runs
                     SET human_tc = task_completion,
                         human_verified = 1
-                    WHERE id IN ({placeholders})""",
+                    WHERE {id_col} IN ({placeholders})""",
                 row_ids,
             )
         conn.commit()
@@ -599,8 +587,10 @@ def export_db_csv(db_path: Path) -> str:
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     try:
-        table = "injection_results" if db_type == "attack" else "clean_runs"
-        rows = conn.execute(f"SELECT * FROM {table} ORDER BY id ASC").fetchall()
+        if db_type == "attack":
+            rows = conn.execute("SELECT * FROM injection_results ORDER BY id ASC").fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM clean_runs ORDER BY scenario ASC, run_index ASC").fetchall()
         out = io.StringIO()
         if not rows:
             return ""
@@ -734,10 +724,10 @@ def make_handler(ctx: VerifyAppContext):
             if parsed.path == "/api/verify":
                 try:
                     db_path = ctx.resolve_allowed_db(body.get("db_path", ""))
-                    row_id = int(body["id"])
+                    row_id = int(body["id"]) if body.get("id") is not None else None
                     db_type = detect_db_type(db_path)
                     if db_type == "attack":
-                        updated = update_attack_row(db_path, row_id, body)
+                        updated = update_attack_row(db_path, int(body["id"]), body)
                     elif db_type == "clean":
                         updated = update_clean_row(db_path, row_id, body)
                     else:

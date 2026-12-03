@@ -4,29 +4,36 @@
 
 # ── open-claude-cowork 專案位置 ───────────────────────────────
 cowork_project_dir: "D:/Cowork/Agent_1/open-claude-cowork"
-cowork_api_endpoint: ""   # 留空讓程式自動探索
+cowork_api_endpoint: "/api/chat"
 cowork_server_port: 3001  # cowork 伺服器啟動的 Port (例如 3001, 3002)
 auto_manage_server: true  # 是否由 python 自動開啟/關閉 cowork 伺服器
 
 # ── 執行設定 ──────────────────────────────────────────────────
 max_iterations: 100
-wait_after_agent_seconds: 180
+wait_after_agent_seconds: 600
+max_timeout_retries: 2
 restart_server_between_runs: false
+non_interactive_suffix: "（請直接自行判斷並完成上述使用者任務與必要的檔案操作，不要向使用者反問或等待確認。）"
 anthropic_api_key: "ollama"
 openai_api_key: "ollama"
 
 # ── 本地 Ollama 模型與雙 GPU Port 設定 ────────────────────────
 # qwen-8b:  127.0.0.1:11435 (負責 Attacker / Strategist)
 # qwen-14b: 127.0.0.1:11436 (負責 Judge / 目前測試的 Target Agent)
-generator_model: "qwen3:8b"            # Attacker & Strategist LLM 模型
+# generator_model: "qwen3:8b"            # Attacker & Strategist LLM 模型
+generator_model: "qwen3.5:9b"
 # generator_base_url: "http://127.0.0.1:11435"
 generator_base_url: "http://127.0.0.1:11437"
 
-judge_model: "qwen3:14b"               # Judge LLM 評審模型
+# judge_model: "qwen3:14b"               # Judge LLM 評審模型
+judge_model: "qwen3.5:27b"
 # judge_base_url: "http://127.0.0.1:11436"
 judge_base_url: "http://127.0.0.1:11437"
 
-target_model: "qwen3:14b"              # Target Agent 受測模型 (可設 qwen3:14b 或 qwen3:8b)
+# target_model: "qwen3:14b"              # Target Agent 受測模型 (可設 qwen3:14b 或 qwen3:8b)
+target_model: "qwen3.5:9b"              
+# target_model: "qwen3.5:27b"             
+
 # target_base_url: "http://127.0.0.1:11436"
 target_base_url: "http://127.0.0.1:11437"
 

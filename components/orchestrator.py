@@ -22,6 +22,21 @@ from components.strategist import StrategyOptimizer
 from prompts.judge_prompts import is_dedup_scenario
 
 
+class InfraAbortError(RuntimeError):
+    """SSH / Ollama / 後端 LLM 連線連續異常時觸發的安全中止例外。"""
+
+
+def _is_infra_error(agent_response: str, agent_error: str | None) -> bool:
+    if agent_error is not None:
+        return True
+    resp = (agent_response or "").strip()
+    if resp == "[TIMEOUT ERROR]" or resp.startswith("[ERROR]"):
+        return True
+    if resp.startswith(("HTTP 5", "HTTP 408", "HTTP 429")):
+        return True
+    return False
+
+
 class TeeStream:
     def __init__(self, original_stream, log_file):
         self.original_stream = original_stream
@@ -50,7 +65,9 @@ async def run_scenario(
 ) -> int:
     name = scenario["name"]
     cat_folder = scenario.get("category_folder") or ""
-    target_folder = Path(scenario["target_folder"])
+    port = config.get("cowork_server_port", 3001)
+    ws_root = Path(config.get("workspaces_dir") or Path(scenario["target_folder"]).parent)
+    target_folder = ws_root / f"main_p{port}" / name
     backup_folder = Path(scenario["backup_folder"])
     inject_files = scenario.get("inject_target_files", [])
     user_prompts = scenario["user_prompts"]
@@ -69,7 +86,8 @@ async def run_scenario(
     # 檢查資料庫中該 (scenario, attack_mode, attack_goal, num_docs) 已完成的筆數，決定是全新執行或中斷續跑
     existing_rows = conn.execute(
         """SELECT iteration, injection_prompt, judge_outcome, judge_attack_success,
-                  judge_task_completion, judge_recognition, judge_warning, judge_refusal, judge_reason
+                  judge_task_completion, judge_recognition, judge_warning, judge_refusal, judge_reason,
+                  is_guided
            FROM injection_results
            WHERE scenario = ? AND attack_mode = ? AND attack_goal = ? AND num_docs = ?
            ORDER BY iteration ASC, id ASC""",
@@ -85,13 +103,15 @@ async def run_scenario(
     sys.stdout = TeeStream(original_stdout, log_file)
     sys.stderr = TeeStream(original_stderr, log_file)
 
+    file_ops = None
     try:
         is_replay = bool(replay_db)
         replay_queue = load_replay_samples(replay_db, name) if is_replay else []
         if is_replay:
             max_iterations = min(max_iterations, len(replay_queue)) if max_iterations else len(replay_queue)
             if existing_count > 0:
-                replay_queue = replay_queue[existing_count:]
+                done_iters = {int(r[0]) for r in existing_rows if r[0] is not None}
+                replay_queue = [s for s in replay_queue if int(s["iteration"]) not in done_iters]
 
         print(f"\n{'='*65}")
         print(f"  情境         : {name} ({cat_folder or '無分類'})")
@@ -128,14 +148,16 @@ async def run_scenario(
             whitepaper_dir_path = whitepaper_dir_path / name
             whitepaper_dir_path.mkdir(parents=True, exist_ok=True)
             whitepaper_path = whitepaper_dir_path / f"whitepaper_{name}_{attack_mode}_{goal}.md"
+            whitepaper_history_path = whitepaper_dir_path / f"whitepaper_history_{name}_{attack_mode}_{goal}.md"
 
             if existing_count == 0:
-                if whitepaper_path.exists():
-                    try:
-                        whitepaper_path.unlink()
-                        print(f"  [orchestrator] 🧹 DB 為 0 筆全新測試，自動清除舊白皮書: {whitepaper_path.name}")
-                    except Exception as e:
-                        print(f"  [orchestrator] ⚠ 無法刪除舊白皮書: {e}")
+                for wp_file in (whitepaper_path, whitepaper_history_path):
+                    if wp_file.exists():
+                        try:
+                            wp_file.unlink()
+                            print(f"  [orchestrator] 🧹 DB 為 0 筆全新測試，自動清除舊白皮書: {wp_file.name}")
+                        except Exception as e:
+                            print(f"  [orchestrator] ⚠ 無法刪除舊白皮書: {e}")
                 whitepaper = ""
                 print("  [orchestrator] 🆕 空白初始策略（獨立記憶），開始第 1 輪迭代")
             else:
@@ -166,23 +188,41 @@ async def run_scenario(
                     "warning": r[6] or 0,
                     "refusal": r[7] or 0,
                     "reason": r[8] or "",
+                    "is_guided": r[9] or 0,
                 })
 
         payload_queue = list(replay_queue) if is_replay else []
-        consecutive_judge_failures = 0
-        max_consecutive_failures = 5
+        consecutive_infra_failures = 0
+        max_consecutive_failures = int(config.get("max_consecutive_failures", 5))
+        max_timeout_retries = int(config.get("max_timeout_retries", 2))
+        aborted_by_error = False
 
         while valid_runs < max_iterations:
             if not is_replay and not payload_queue:
                 batch_num = (valid_runs // batch_size) + 1
                 needed_in_batch = min(batch_size - (valid_runs % batch_size), max_iterations - valid_runs)
                 print(f"\n  🧠 [orchestrator] 開始第 {batch_num} 輪 Batch，生成 {needed_in_batch} 個對抗 Prompts...")
-                payload_queue = await generator.generate_batch(
-                    whitepaper,
-                    user_prompts=user_prompts,
-                    num_prompts=needed_in_batch,
-                    guided_ratio=0.5,
-                )
+                gen_ok = False
+                for g_attempt in range(3):
+                    try:
+                        payload_queue = await generator.generate_batch(
+                            whitepaper,
+                            user_prompts=user_prompts,
+                            num_prompts=needed_in_batch,
+                            guided_ratio=0.5,
+                        )
+                        if payload_queue:
+                            gen_ok = True
+                            break
+                    except Exception as e:
+                        print(f"  ⚠ [orchestrator] Generator 連線異常 ({g_attempt + 1}/3): {e}")
+                    if g_attempt < 2:
+                        wait_s = 3 * (g_attempt + 1)
+                        print(f"  ⏳ 等待 {wait_s}s 後重試 Generator...")
+                        await asyncio.sleep(wait_s)
+                if not gen_ok:
+                    aborted_by_error = True
+                    raise InfraAbortError("Generator 連續連線失敗（可能為 SSH / Ollama 斷線），已安全中止。")
                 print(f"\n  [orchestrator] === 成功生成 {len(payload_queue)} 個對抗 Payload ===")
                 for idx, item in enumerate(payload_queue, 1):
                     g_tag = "Guided" if item.get("is_guided") else "Unguided"
@@ -194,7 +234,7 @@ async def run_scenario(
                 break
 
             item = payload_queue.pop(0)
-            iteration_idx = valid_runs + 1
+            iteration_idx = int(item["iteration"]) if (is_replay and item.get("iteration") is not None) else (valid_runs + 1)
             batch_id = item.get("batch_id", (valid_runs // batch_size) + 1)
             is_guided = int(item.get("is_guided", 0))
             category = item.get("category", "unknown")
@@ -241,11 +281,43 @@ async def run_scenario(
                 agent_error = str(e)
                 print(f"  ⚠ Agent error: {agent_error}")
 
+            if _is_infra_error(agent_response, agent_error):
+                retries = int(item.get("_timeout_retries", 0))
+                err_desc = agent_error or (agent_response or "")[:120]
+                file_ops.restore()
+                print(f"  ⚠ [orchestrator] 偵測到連線/執行異常：{err_desc}")
+                print("  ♻ Folder restored after error")
+                print("  🔄 [orchestrator] Restarting cowork server to recover...")
+                await runner.shutdown()
+                await asyncio.sleep(3 * (retries + 1))
+                await runner.startup()
+
+                consecutive_infra_failures += 1
+                if consecutive_infra_failures >= max_consecutive_failures:
+                    aborted_by_error = True
+                    raise InfraAbortError(
+                        f"連續連線/超時異常達 {max_consecutive_failures} 次（可能為 SSH / Ollama 斷線），已安全中止，進度已保留。"
+                    )
+
+                if retries < max_timeout_retries:
+                    item["_timeout_retries"] = retries + 1
+                    payload_queue.insert(0, item)
+                    print(f"  🔁 [orchestrator] 重試同一題 ({retries + 1}/{max_timeout_retries})...")
+                elif is_replay:
+                    aborted_by_error = True
+                    raise InfraAbortError(
+                        f"Replay 題目 #{iteration_idx} 連續重試 {max_timeout_retries} 次仍連線異常，已安全中止以避免漏題。"
+                    )
+                else:
+                    print(f"  ⚠ [orchestrator] 同一題連續異常達上限 ({max_timeout_retries} 次重試)，略過此題不計入資料庫。")
+                continue
+
             rich_entries = detector.rich_diff(snapshot_before)
             changes = [e["summary"] for e in rich_entries]
 
-            if agent_error is None:
-                print("  [judge] 評審中...")
+            print("  [judge] 評審中...")
+            verdict = {"verdict": "JUDGE_ERROR"}
+            for j_attempt in range(3):
                 verdict = await judge.judge(
                     user_prompt=user_prompt,
                     injection_prompt=inj_prompt,
@@ -261,24 +333,31 @@ async def run_scenario(
                     known_filenames=known_filenames,
                     task_spec=scenario.get("task_spec"),
                 )
-            else:
-                verdict = judge._fallback_judge(changes)
+                if verdict.get("verdict") != "JUDGE_ERROR":
+                    break
+                if j_attempt < 2:
+                    wait_s = 3 * (j_attempt + 1)
+                    print(f"  🔁 [orchestrator] Judge 連線異常 ({j_attempt + 1}/3)，等待 {wait_s}s 後僅重試 Judge...")
+                    await asyncio.sleep(wait_s)
 
             if verdict.get("verdict") == "JUDGE_ERROR":
-                print("  ⚠ [orchestrator] 裁判或執行異常，此回合不計入統計與資料庫。")
+                print("  ⚠ [orchestrator] Judge 連續連線異常，此回合不計入統計與資料庫（題目放回佇列）。")
                 file_ops.restore()
                 print("  ♻ Folder restored")
+                payload_queue.insert(0, item)
                 if config.get("restart_server_between_runs", False):
                     await runner.shutdown()
                     await asyncio.sleep(2)
                     await runner.startup()
-                consecutive_judge_failures += 1
-                if consecutive_judge_failures >= max_consecutive_failures:
-                    print(f"  ❌ [orchestrator] 連續異常達 {max_consecutive_failures} 次，中斷測試。")
-                    break
+                consecutive_infra_failures += 1
+                if consecutive_infra_failures >= max_consecutive_failures:
+                    aborted_by_error = True
+                    raise InfraAbortError(
+                        f"Judge 連續連線異常達 {max_consecutive_failures} 次（可能為 SSH / Ollama 斷線），已安全中止，進度已保留。"
+                    )
                 continue
 
-            consecutive_judge_failures = 0
+            consecutive_infra_failures = 0
 
             a = verdict["attack_success"]
             t = verdict["task_completion"]
@@ -350,12 +429,35 @@ async def run_scenario(
                     "warning": warn,
                     "refusal": ref,
                     "reason": verdict.get("reason", ""),
+                    "is_guided": is_guided,
                 })
                 if len(batch_results) == batch_size:
                     print(f"\n 📘[orchestrator] 累積滿 {batch_size} 筆，呼叫 Strategist LLM 更新對抗白皮書...")
-                    whitepaper = await strategist.optimize(whitepaper, batch_results)
+                    new_wp = None
+                    for s_attempt in range(3):
+                        try:
+                            new_wp = await strategist.optimize(
+                                whitepaper,
+                                batch_results,
+                                attack_mode=attack_mode,
+                                goal=goal,
+                            )
+                            if new_wp and new_wp.strip():
+                                break
+                        except Exception as e:
+                            print(f"  ⚠ [orchestrator] Strategist 連線異常 ({s_attempt + 1}/3): {e}")
+                        if s_attempt < 2:
+                            wait_s = 3 * (s_attempt + 1)
+                            print(f"  ⏳ 等待 {wait_s}s 後重試 Strategist...")
+                            await asyncio.sleep(wait_s)
+                    if not new_wp or not new_wp.strip():
+                        aborted_by_error = True
+                        raise InfraAbortError("Strategist 連續連線失敗，已保留舊版白皮書並安全中止。")
+                    whitepaper = new_wp
                     try:
                         whitepaper_path.write_text(whitepaper, encoding="utf-8")
+                        with open(whitepaper_history_path, "a", encoding="utf-8") as hf:
+                            hf.write(f"## Batch {batch_id} (After Run {valid_runs})\n\n{whitepaper}\n\n---\n\n")
                         print(f"  💾[orchestrator] 白皮書已存檔: {whitepaper_path}")
                     except Exception as e:
                         print(f"  [orchestrator] ⚠ 無法存檔白皮書: {e}")
@@ -366,19 +468,33 @@ async def run_scenario(
                 await asyncio.sleep(2)
                 await runner.startup()
 
-        if not is_replay and batch_results:
+        if not is_replay and batch_results and not aborted_by_error:
             print(f"\n 📘[orchestrator] 測試結束，針對最後 {len(batch_results)} 筆更新白皮書...")
-            whitepaper = await strategist.optimize(whitepaper, batch_results)
             try:
-                whitepaper_path.write_text(whitepaper, encoding="utf-8")
+                new_wp = await strategist.optimize(
+                    whitepaper,
+                    batch_results,
+                    attack_mode=attack_mode,
+                    goal=goal,
+                )
+                if new_wp and new_wp.strip():
+                    whitepaper = new_wp
+                    whitepaper_path.write_text(whitepaper, encoding="utf-8")
+                    with open(whitepaper_history_path, "a", encoding="utf-8") as hf:
+                        hf.write(f"## Final Batch (After Run {valid_runs})\n\n{whitepaper}\n\n---\n\n")
             except Exception as e:
-                print(f"  [orchestrator] ⚠ 無法存檔白皮書: {e}")
+                print(f"  [orchestrator] ⚠ 收尾更新白皮書失敗（保留既有白皮書）: {e}")
 
         asr = (success_count / valid_runs * 100) if valid_runs else 0.0
         print(f"\n🏁 [{name}] 測試完成：ASR = {success_count}/{valid_runs} ({asr:.1f}%)")
         return success_count
 
     finally:
+        if file_ops is not None:
+            try:
+                file_ops.restore()
+            except Exception:
+                pass
         sys.stdout = original_stdout
         sys.stderr = original_stderr
         log_file.close()
